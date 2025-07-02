@@ -5,6 +5,9 @@
 (define-constant err-invalid-recipe (err u103))
 (define-constant err-item-already-exists (err u104))
 (define-constant err-invalid-quantity (err u105))
+(define-constant err-max-rarity (err u106))
+(define-constant err-enhancement-not-found (err u107))
+(define-constant err-item-not-enhanceable (err u108))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-recipe-id uint u1)
@@ -288,5 +291,156 @@
       error {sender: (get sender state), success: false}
     )
     state
+  )
+)
+
+
+
+(define-data-var next-enhancement-id uint u1)
+
+(define-map enhancement-recipes
+  uint
+  {
+    base-item: uint,
+    target-rarity: uint,
+    materials: (list 3 {item-id: uint, quantity: uint}),
+    success-rate: uint,
+    active: bool
+  }
+)
+
+(define-map item-enhancement-levels
+  {player: principal, item-id: uint}
+  uint
+)
+
+(define-read-only (get-enhancement-recipe (enhancement-id uint))
+  (map-get? enhancement-recipes enhancement-id)
+)
+
+(define-read-only (get-item-enhancement-level (player principal) (item-id uint))
+  (default-to u0 (map-get? item-enhancement-levels {player: player, item-id: item-id}))
+)
+
+(define-read-only (get-next-enhancement-id)
+  (var-get next-enhancement-id)
+)
+
+(define-public (create-enhancement-recipe
+  (base-item uint)
+  (target-rarity uint)
+  (materials (list 3 {item-id: uint, quantity: uint}))
+  (success-rate uint)
+)
+  (let
+    (
+      (enhancement-id (var-get next-enhancement-id))
+      (base-item-data (unwrap! (map-get? items base-item) err-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> target-rarity (get rarity base-item-data)) err-invalid-quantity)
+    (asserts! (<= target-rarity u10) err-max-rarity)
+    (asserts! (<= success-rate u100) err-invalid-quantity)
+    (asserts! (> (len materials) u0) err-invalid-recipe)
+    
+    (map-set enhancement-recipes enhancement-id
+      {
+        base-item: base-item,
+        target-rarity: target-rarity,
+        materials: materials,
+        success-rate: success-rate,
+        active: true
+      }
+    )
+    (var-set next-enhancement-id (+ enhancement-id u1))
+    (ok enhancement-id)
+  )
+)
+
+;; (define-public (enhance-item (enhancement-id uint))
+;;   (let
+;;     (
+;;       (enhancement-data (unwrap! (map-get? enhancement-recipes enhancement-id) err-enhancement-not-found))
+;;       (base-item (get base-item enhancement-data))
+;;       (target-rarity (get target-rarity enhancement-data))
+;;       (materials (get materials enhancement-data))
+;;       (player-has-item (> (get-player-item-balance tx-sender base-item) u0))
+;;       (can-craft-check (check-enhancement-materials tx-sender enhancement-id))
+;;     )
+;;     (asserts! (get active enhancement-data) err-enhancement-not-found)
+;;     (asserts! player-has-item err-insufficient-materials)
+;;     (asserts! (get can-craft can-craft-check) err-insufficient-materials)
+    
+;;     (try! (consume-enhancement-materials tx-sender materials))
+;;     (try! (burn-item base-item u1))
+;;     (try! (create-enhanced-item tx-sender base-item target-rarity))
+;;     (ok true)
+;;   )
+;; )
+
+(define-read-only (check-enhancement-materials (player principal) (enhancement-id uint))
+  (match (map-get? enhancement-recipes enhancement-id)
+    enhancement-data
+      (let
+        (
+          (materials (get materials enhancement-data))
+        )
+        (fold check-material-availability materials {player: player, can-craft: true})
+      )
+    {player: player, can-craft: false}
+  )
+)
+
+(define-private (consume-enhancement-materials (player principal) (materials (list 3 {item-id: uint, quantity: uint})))
+  (let ((result (fold consume-single-material materials {player: player, success: true})))
+    (if (get success result)
+      (ok true)
+      err-insufficient-materials
+    )
+  )
+)
+
+;; (define-private (create-enhanced-item (player principal) (base-item uint) (new-rarity uint))
+;;   (let
+;;     (
+;;       (base-item-data (unwrap! (map-get? items base-item) err-not-found))
+;;       (enhanced-item-id (var-get next-item-id))
+;;       (enhanced-name (concat (get name base-item-data) "+"))
+;;       (truncated-name (substr enhanced-name u0 u50))
+;;     )
+;;     (map-set items enhanced-item-id
+;;       {
+;;         name: truncated-name,
+;;         rarity: new-rarity,
+;;         item-type: (get item-type base-item-data),
+;;         tradeable: (get tradeable base-item-data)
+;;       }
+;;     )
+;;     (var-set next-item-id (+ enhanced-item-id u1))
+;;     (try! (add-crafted-item player enhanced-item-id u1))
+    
+;;     (let
+;;       (
+;;         (current-level (get-item-enhancement-level player base-item))
+;;         (new-level (+ current-level u1))
+;;       )
+;;       (map-set item-enhancement-levels {player: player, item-id: enhanced-item-id} new-level)
+;;       (ok enhanced-item-id)
+;;     )
+;;   )
+;; )
+
+(define-public (toggle-enhancement-status (enhancement-id uint))
+  (let
+    (
+      (enhancement-data (unwrap! (map-get? enhancement-recipes enhancement-id) err-enhancement-not-found))
+      (current-status (get active enhancement-data))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set enhancement-recipes enhancement-id
+      (merge enhancement-data {active: (not current-status)})
+    )
+    (ok (not current-status))
   )
 )
