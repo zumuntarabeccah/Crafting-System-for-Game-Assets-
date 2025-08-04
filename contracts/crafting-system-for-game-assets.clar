@@ -8,9 +8,15 @@
 (define-constant err-max-rarity (err u106))
 (define-constant err-enhancement-not-found (err u107))
 (define-constant err-item-not-enhanceable (err u108))
+(define-constant err-stake-not-found (err u109))
+(define-constant err-stake-not-ready (err u110))
+(define-constant err-pool-not-found (err u111))
+(define-constant err-insufficient-staked (err u112))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-recipe-id uint u1)
+(define-data-var next-stake-id uint u1)
+(define-data-var next-pool-id uint u1)
 
 (define-map items
   uint
@@ -42,6 +48,36 @@
   principal
 )
 
+(define-map staking-pools
+  uint
+  {
+    item-type: (string-ascii 20),
+    reward-item: uint,
+    reward-rate: uint,
+    min-duration: uint,
+    penalty-rate: uint,
+    active: bool
+  }
+)
+
+(define-map stakes
+  uint
+  {
+    staker: principal,
+    pool-id: uint,
+    item-id: uint,
+    quantity: uint,
+    start-block: uint,
+    duration: uint,
+    claimed: bool
+  }
+)
+
+(define-map player-stakes
+  principal
+  (list 20 uint)
+)
+
 (define-read-only (get-contract-owner)
   contract-owner
 )
@@ -64,6 +100,26 @@
 
 (define-read-only (get-next-recipe-id)
   (var-get next-recipe-id)
+)
+
+(define-read-only (get-staking-pool (pool-id uint))
+  (map-get? staking-pools pool-id)
+)
+
+(define-read-only (get-stake (stake-id uint))
+  (map-get? stakes stake-id)
+)
+
+(define-read-only (get-player-stakes (player principal))
+  (default-to (list) (map-get? player-stakes player))
+)
+
+(define-read-only (get-next-stake-id)
+  (var-get next-stake-id)
+)
+
+(define-read-only (get-next-pool-id)
+  (var-get next-pool-id)
 )
 
 (define-read-only (check-crafting-materials (player principal) (recipe-id uint))
@@ -442,5 +498,154 @@
       (merge enhancement-data {active: (not current-status)})
     )
     (ok (not current-status))
+  )
+)
+
+(define-public (create-staking-pool
+  (item-type (string-ascii 20))
+  (reward-item uint)
+  (reward-rate uint)
+  (min-duration uint)
+  (penalty-rate uint)
+)
+  (let
+    (
+      (pool-id (var-get next-pool-id))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (map-get? items reward-item)) err-not-found)
+    (asserts! (> reward-rate u0) err-invalid-quantity)
+    (asserts! (> min-duration u0) err-invalid-quantity)
+    (asserts! (<= penalty-rate u100) err-invalid-quantity)
+    
+    (map-set staking-pools pool-id
+      {
+        item-type: item-type,
+        reward-item: reward-item,
+        reward-rate: reward-rate,
+        min-duration: min-duration,
+        penalty-rate: penalty-rate,
+        active: true
+      }
+    )
+    (var-set next-pool-id (+ pool-id u1))
+    (ok pool-id)
+  )
+)
+
+(define-public (stake-item (pool-id uint) (item-id uint) (quantity uint) (duration uint))
+  (let
+    (
+      (stake-id (var-get next-stake-id))
+      (pool-data (unwrap! (map-get? staking-pools pool-id) err-pool-not-found))
+      (item-data (unwrap! (map-get? items item-id) err-not-found))
+      (player-balance (get-player-item-balance tx-sender item-id))
+      (current-stakes (get-player-stakes tx-sender))
+    )
+    (asserts! (get active pool-data) err-pool-not-found)
+    (asserts! (is-eq (get item-type item-data) (get item-type pool-data)) err-invalid-recipe)
+    (asserts! (>= player-balance quantity) err-insufficient-materials)
+    (asserts! (>= duration (get min-duration pool-data)) err-invalid-quantity)
+    (asserts! (> quantity u0) err-invalid-quantity)
+    
+    (map-set stakes stake-id
+      {
+        staker: tx-sender,
+        pool-id: pool-id,
+        item-id: item-id,
+        quantity: quantity,
+        start-block: stacks-block-height,
+        duration: duration,
+        claimed: false
+      }
+    )
+    
+    (map-set player-stakes tx-sender (unwrap! (as-max-len? (append current-stakes stake-id) u20) err-invalid-quantity))
+    (var-set next-stake-id (+ stake-id u1))
+    
+    (try! (burn-item item-id quantity))
+    (ok stake-id)
+  )
+)
+
+(define-public (claim-stake-rewards (stake-id uint))
+  (let
+    (
+      (stake-data (unwrap! (map-get? stakes stake-id) err-stake-not-found))
+      (pool-data (unwrap! (map-get? staking-pools (get pool-id stake-data)) err-pool-not-found))
+      (end-block (+ (get start-block stake-data) (get duration stake-data)))
+      (is-complete (>= stacks-block-height end-block))
+      (reward-quantity (calculate-reward-quantity stake-data pool-data is-complete))
+    )
+    (asserts! (is-eq tx-sender (get staker stake-data)) err-owner-only)
+    (asserts! (not (get claimed stake-data)) err-stake-not-found)
+    
+    (map-set stakes stake-id (merge stake-data {claimed: true}))
+    
+    (unwrap-panic (add-crafted-item tx-sender (get item-id stake-data) (get quantity stake-data)))
+    (unwrap-panic (add-crafted-item tx-sender (get reward-item pool-data) reward-quantity))
+    (ok reward-quantity)
+  )
+)
+
+(define-public (emergency-unstake (stake-id uint))
+  (let
+    (
+      (stake-data (unwrap! (map-get? stakes stake-id) err-stake-not-found))
+      (pool-data (unwrap! (map-get? staking-pools (get pool-id stake-data)) err-pool-not-found))
+      (end-block (+ (get start-block stake-data) (get duration stake-data)))
+      (penalty-quantity (/ (* (get quantity stake-data) (get penalty-rate pool-data)) u100))
+      (return-quantity (- (get quantity stake-data) penalty-quantity))
+    )
+    (asserts! (is-eq tx-sender (get staker stake-data)) err-owner-only)
+    (asserts! (not (get claimed stake-data)) err-stake-not-found)
+    (asserts! (< stacks-block-height end-block) err-stake-not-ready)
+    
+    (map-set stakes stake-id (merge stake-data {claimed: true}))
+    (unwrap-panic (add-crafted-item tx-sender (get item-id stake-data) return-quantity))
+    (ok return-quantity)
+  )
+)
+
+(define-public (toggle-pool-status (pool-id uint))
+  (let
+    (
+      (pool-data (unwrap! (map-get? staking-pools pool-id) err-pool-not-found))
+      (current-status (get active pool-data))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set staking-pools pool-id (merge pool-data {active: (not current-status)}))
+    (ok (not current-status))
+  )
+)
+
+(define-read-only (calculate-stake-rewards (stake-id uint))
+  (match (map-get? stakes stake-id)
+    stake-data
+      (match (map-get? staking-pools (get pool-id stake-data))
+        pool-data
+          (let
+            (
+              (end-block (+ (get start-block stake-data) (get duration stake-data)))
+              (is-complete (>= stacks-block-height end-block))
+            )
+            (ok (calculate-reward-quantity stake-data pool-data is-complete))
+          )
+        err-pool-not-found
+      )
+    err-stake-not-found
+  )
+)
+
+(define-private (calculate-reward-quantity (stake-data {staker: principal, pool-id: uint, item-id: uint, quantity: uint, start-block: uint, duration: uint, claimed: bool}) (pool-data {item-type: (string-ascii 20), reward-item: uint, reward-rate: uint, min-duration: uint, penalty-rate: uint, active: bool}) (is-complete bool))
+  (let
+    (
+      (base-reward (/ (* (get quantity stake-data) (get reward-rate pool-data)) u100))
+    )
+    (if is-complete
+      base-reward
+      u0
+    )
   )
 )
