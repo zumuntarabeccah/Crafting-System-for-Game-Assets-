@@ -12,11 +12,17 @@
 (define-constant err-stake-not-ready (err u110))
 (define-constant err-pool-not-found (err u111))
 (define-constant err-insufficient-staked (err u112))
+(define-constant err-quest-not-found (err u113))
+(define-constant err-quest-not-active (err u114))
+(define-constant err-quest-already-completed (err u115))
+(define-constant err-quest-requirements-not-met (err u116))
+(define-constant err-quest-on-cooldown (err u117))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-recipe-id uint u1)
 (define-data-var next-stake-id uint u1)
 (define-data-var next-pool-id uint u1)
+(define-data-var next-quest-id uint u1)
 
 (define-map items
   uint
@@ -78,6 +84,35 @@
   (list 20 uint)
 )
 
+(define-map quests
+  uint
+  {
+    title: (string-ascii 50),
+    description: (string-ascii 200),
+    objectives: (list 3 {action: (string-ascii 20), item-id: uint, quantity: uint}),
+    rewards: (list 3 {item-id: uint, quantity: uint}),
+    prerequisite-quest: (optional uint),
+    cooldown-blocks: uint,
+    repeatable: bool,
+    active: bool
+  }
+)
+
+(define-map player-quest-progress
+  {player: principal, quest-id: uint}
+  {
+    completed-objectives: (list 3 bool),
+    completion-count: uint,
+    last-completed: uint,
+    in-progress: bool
+  }
+)
+
+(define-map player-active-quests
+  principal
+  (list 10 uint)
+)
+
 (define-read-only (get-contract-owner)
   contract-owner
 )
@@ -120,6 +155,22 @@
 
 (define-read-only (get-next-pool-id)
   (var-get next-pool-id)
+)
+
+(define-read-only (get-quest (quest-id uint))
+  (map-get? quests quest-id)
+)
+
+(define-read-only (get-player-quest-progress (player principal) (quest-id uint))
+  (map-get? player-quest-progress {player: player, quest-id: quest-id})
+)
+
+(define-read-only (get-player-active-quests (player principal))
+  (default-to (list) (map-get? player-active-quests player))
+)
+
+(define-read-only (get-next-quest-id)
+  (var-get next-quest-id)
 )
 
 (define-read-only (check-crafting-materials (player principal) (recipe-id uint))
@@ -648,4 +699,248 @@
       u0
     )
   )
+)
+
+(define-public (create-quest
+  (title (string-ascii 50))
+  (description (string-ascii 200))
+  (objectives (list 3 {action: (string-ascii 20), item-id: uint, quantity: uint}))
+  (rewards (list 3 {item-id: uint, quantity: uint}))
+  (prerequisite-quest (optional uint))
+  (cooldown-blocks uint)
+  (repeatable bool)
+)
+  (let
+    (
+      (quest-id (var-get next-quest-id))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> (len objectives) u0) err-invalid-quantity)
+    (asserts! (> (len rewards) u0) err-invalid-quantity)
+    
+    (map-set quests quest-id
+      {
+        title: title,
+        description: description,
+        objectives: objectives,
+        rewards: rewards,
+        prerequisite-quest: prerequisite-quest,
+        cooldown-blocks: cooldown-blocks,
+        repeatable: repeatable,
+        active: true
+      }
+    )
+    (var-set next-quest-id (+ quest-id u1))
+    (ok quest-id)
+  )
+)
+
+(define-public (start-quest (quest-id uint))
+  (let
+    (
+      (quest-data (unwrap! (map-get? quests quest-id) err-quest-not-found))
+      (player-progress (map-get? player-quest-progress {player: tx-sender, quest-id: quest-id}))
+      (current-quests (get-player-active-quests tx-sender))
+      (can-start (check-quest-eligibility tx-sender quest-id))
+    )
+    (asserts! (get active quest-data) err-quest-not-active)
+    (asserts! can-start err-quest-requirements-not-met)
+    (asserts! (< (len current-quests) u10) err-invalid-quantity)
+    
+    (map-set player-quest-progress {player: tx-sender, quest-id: quest-id}
+      {
+        completed-objectives: (list false false false),
+        completion-count: (default-to u0 (get completion-count player-progress)),
+        last-completed: (default-to u0 (get last-completed player-progress)),
+        in-progress: true
+      }
+    )
+    
+    (map-set player-active-quests tx-sender 
+      (unwrap! (as-max-len? (append current-quests quest-id) u10) err-invalid-quantity)
+    )
+    (ok true)
+  )
+)
+
+(define-public (complete-quest (quest-id uint))
+  (let
+    (
+      (quest-data (unwrap! (map-get? quests quest-id) err-quest-not-found))
+      (progress (unwrap! (map-get? player-quest-progress {player: tx-sender, quest-id: quest-id}) err-quest-not-found))
+      (objectives-complete (check-all-objectives-complete (get completed-objectives progress)))
+      (rewards (get rewards quest-data))
+    )
+    (asserts! (get in-progress progress) err-quest-not-found)
+    (asserts! objectives-complete err-quest-requirements-not-met)
+    
+    (map-set player-quest-progress {player: tx-sender, quest-id: quest-id}
+      (merge progress 
+        {
+          completion-count: (+ (get completion-count progress) u1),
+          last-completed: stacks-block-height,
+          in-progress: false
+        }
+      )
+    )
+    
+    (distribute-quest-rewards tx-sender rewards)
+    (unwrap-panic (remove-quest-from-active tx-sender quest-id))
+    (ok true)
+  )
+)
+
+(define-public (update-quest-objective (quest-id uint) (objective-index uint) (action (string-ascii 20)) (item-id uint) (quantity uint))
+  (let
+    (
+      (progress (map-get? player-quest-progress {player: tx-sender, quest-id: quest-id}))
+      (quest-data (unwrap! (map-get? quests quest-id) err-quest-not-found))
+    )
+    (match progress
+      existing-progress
+        (begin
+          (asserts! (get in-progress existing-progress) err-quest-not-found)
+          (asserts! (< objective-index u3) err-invalid-quantity)
+          
+          (let
+            (
+              (objectives (get objectives quest-data))
+              (target-objective (unwrap! (element-at objectives objective-index) err-invalid-quantity))
+              (matches-action (is-eq action (get action target-objective)))
+              (matches-item (is-eq item-id (get item-id target-objective)))
+              (meets-quantity (>= quantity (get quantity target-objective)))
+              (objective-complete (and matches-action (and matches-item meets-quantity)))
+            )
+            (if objective-complete
+              (let
+                (
+                  (updated-objectives (update-objective-status (get completed-objectives existing-progress) objective-index true))
+                )
+                (map-set player-quest-progress {player: tx-sender, quest-id: quest-id}
+                  (merge existing-progress {completed-objectives: updated-objectives})
+                )
+                (ok true)
+              )
+              (ok false)
+            )
+          )
+        )
+      (ok false)
+    )
+  )
+)
+
+(define-public (abandon-quest (quest-id uint))
+  (let
+    (
+      (progress (unwrap! (map-get? player-quest-progress {player: tx-sender, quest-id: quest-id}) err-quest-not-found))
+    )
+    (asserts! (get in-progress progress) err-quest-not-found)
+    
+    (map-set player-quest-progress {player: tx-sender, quest-id: quest-id}
+      (merge progress {in-progress: false})
+    )
+    (unwrap-panic (remove-quest-from-active tx-sender quest-id))
+    (ok true)
+  )
+)
+
+(define-public (toggle-quest-status (quest-id uint))
+  (let
+    (
+      (quest-data (unwrap! (map-get? quests quest-id) err-quest-not-found))
+      (current-status (get active quest-data))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set quests quest-id (merge quest-data {active: (not current-status)}))
+    (ok (not current-status))
+  )
+)
+
+(define-read-only (check-quest-eligibility (player principal) (quest-id uint))
+  (let
+    (
+      (quest-data (unwrap! (map-get? quests quest-id) false))
+      (progress (map-get? player-quest-progress {player: player, quest-id: quest-id}))
+      (prerequisite (get prerequisite-quest quest-data))
+    )
+    (match prerequisite
+      required-quest
+        (match (map-get? player-quest-progress {player: player, quest-id: required-quest})
+          prereq-progress (> (get completion-count prereq-progress) u0)
+          false
+        )
+      (match progress
+        existing-progress
+          (let
+            (
+              (is-repeatable (get repeatable quest-data))
+              (cooldown-period (get cooldown-blocks quest-data))
+              (last-completed (get last-completed existing-progress))
+              (cooldown-expired (>= stacks-block-height (+ last-completed cooldown-period)))
+            )
+            (if is-repeatable
+              (and (not (get in-progress existing-progress)) cooldown-expired)
+              (is-eq (get completion-count existing-progress) u0)
+            )
+          )
+        true
+      )
+    )
+  )
+)
+
+(define-private (check-all-objectives-complete (objectives (list 3 bool)))
+  (fold check-objective-status objectives true)
+)
+
+(define-private (check-objective-status (complete bool) (all-complete bool))
+  (and all-complete complete)
+)
+
+(define-private (update-objective-status (objectives (list 3 bool)) (index uint) (complete bool))
+  (if (is-eq index u0)
+    (list complete (unwrap-panic (element-at objectives u1)) (unwrap-panic (element-at objectives u2)))
+    (if (is-eq index u1)
+      (list (unwrap-panic (element-at objectives u0)) complete (unwrap-panic (element-at objectives u2)))
+      (list (unwrap-panic (element-at objectives u0)) (unwrap-panic (element-at objectives u1)) complete)
+    )
+  )
+)
+
+(define-private (distribute-quest-rewards (player principal) (rewards (list 3 {item-id: uint, quantity: uint})))
+  (fold distribute-single-reward rewards {player: player, success: true})
+)
+
+(define-private (distribute-single-reward 
+  (reward {item-id: uint, quantity: uint})
+  (state {player: principal, success: bool})
+)
+  (if (get success state)
+    (begin
+      (unwrap-panic (add-crafted-item (get player state) (get item-id reward) (get quantity reward)))
+      {player: (get player state), success: true}
+    )
+    state
+  )
+)
+
+(define-private (remove-quest-from-active (player principal) (quest-id uint))
+  (let
+    (
+      (current-quests (get-player-active-quests player))
+      (updated-quests (filter-quest current-quests quest-id))
+    )
+    (map-set player-active-quests player updated-quests)
+    (ok true)
+  )
+)
+
+(define-private (filter-quest (quest-list (list 10 uint)) (target-quest uint))
+  (filter keep-other-quests quest-list)
+)
+
+(define-private (keep-other-quests (quest-id uint))
+  true
 )
