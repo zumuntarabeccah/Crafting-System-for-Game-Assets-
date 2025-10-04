@@ -17,12 +17,17 @@
 (define-constant err-quest-already-completed (err u115))
 (define-constant err-quest-requirements-not-met (err u116))
 (define-constant err-quest-on-cooldown (err u117))
+(define-constant err-achievement-not-found (err u118))
+(define-constant err-achievement-already-claimed (err u119))
+(define-constant err-achievement-locked (err u120))
+(define-constant err-criteria-not-met (err u121))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-recipe-id uint u1)
 (define-data-var next-stake-id uint u1)
 (define-data-var next-pool-id uint u1)
 (define-data-var next-quest-id uint u1)
+(define-data-var next-achievement-id uint u1)
 
 (define-map items
   uint
@@ -113,6 +118,41 @@
   (list 10 uint)
 )
 
+(define-map achievements
+  uint
+  {
+    title: (string-ascii 50),
+    description: (string-ascii 100),
+    category: (string-ascii 20),
+    criteria-type: (string-ascii 20),
+    criteria-value: uint,
+    badge-item: uint,
+    tier: uint,
+    active: bool
+  }
+)
+
+(define-map player-achievements
+  {player: principal, achievement-id: uint}
+  {
+    progress: uint,
+    claimed: bool,
+    claimed-at: uint
+  }
+)
+
+(define-map player-achievement-stats
+  principal
+  {
+    total-claimed: uint,
+    items-crafted: uint,
+    items-collected: uint,
+    quests-completed: uint,
+    items-staked: uint,
+    trades-completed: uint
+  }
+)
+
 (define-read-only (get-contract-owner)
   contract-owner
 )
@@ -171,6 +211,32 @@
 
 (define-read-only (get-next-quest-id)
   (var-get next-quest-id)
+)
+
+(define-read-only (get-achievement (achievement-id uint))
+  (map-get? achievements achievement-id)
+)
+
+(define-read-only (get-player-achievement (player principal) (achievement-id uint))
+  (map-get? player-achievements {player: player, achievement-id: achievement-id})
+)
+
+(define-read-only (get-player-achievement-stats (player principal))
+  (default-to 
+    {
+      total-claimed: u0,
+      items-crafted: u0,
+      items-collected: u0,
+      quests-completed: u0,
+      items-staked: u0,
+      trades-completed: u0
+    }
+    (map-get? player-achievement-stats player)
+  )
+)
+
+(define-read-only (get-next-achievement-id)
+  (var-get next-achievement-id)
 )
 
 (define-read-only (check-crafting-materials (player principal) (recipe-id uint))
@@ -943,4 +1009,171 @@
 
 (define-private (keep-other-quests (quest-id uint))
   true
+)
+
+(define-public (create-achievement
+  (title (string-ascii 50))
+  (description (string-ascii 100))
+  (category (string-ascii 20))
+  (criteria-type (string-ascii 20))
+  (criteria-value uint)
+  (badge-item uint)
+  (tier uint)
+)
+  (let
+    (
+      (achievement-id (var-get next-achievement-id))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (map-get? items badge-item)) err-not-found)
+    (asserts! (> criteria-value u0) err-invalid-quantity)
+    (asserts! (<= tier u5) err-invalid-quantity)
+    
+    (map-set achievements achievement-id
+      {
+        title: title,
+        description: description,
+        category: category,
+        criteria-type: criteria-type,
+        criteria-value: criteria-value,
+        badge-item: badge-item,
+        tier: tier,
+        active: true
+      }
+    )
+    (var-set next-achievement-id (+ achievement-id u1))
+    (ok achievement-id)
+  )
+)
+
+(define-public (claim-achievement (achievement-id uint))
+  (let
+    (
+      (achievement-data (unwrap! (map-get? achievements achievement-id) err-achievement-not-found))
+      (player-progress (map-get? player-achievements {player: tx-sender, achievement-id: achievement-id}))
+      (stats (get-player-achievement-stats tx-sender))
+      (current-progress (get-achievement-progress stats (get criteria-type achievement-data)))
+    )
+    (asserts! (get active achievement-data) err-achievement-locked)
+    (asserts! (>= current-progress (get criteria-value achievement-data)) err-criteria-not-met)
+    
+    (match player-progress
+      existing
+        (asserts! (not (get claimed existing)) err-achievement-already-claimed)
+      true
+    )
+    
+    (map-set player-achievements {player: tx-sender, achievement-id: achievement-id}
+      {
+        progress: current-progress,
+        claimed: true,
+        claimed-at: stacks-block-height
+      }
+    )
+    
+    (map-set player-achievement-stats tx-sender
+      (merge stats {total-claimed: (+ (get total-claimed stats) u1)})
+    )
+    
+    (unwrap-panic (add-crafted-item tx-sender (get badge-item achievement-data) u1))
+    (ok true)
+  )
+)
+
+(define-public (update-achievement-progress (stat-type (string-ascii 20)) (increment uint))
+  (let
+    (
+      (stats (get-player-achievement-stats tx-sender))
+    )
+    (if (is-eq stat-type "crafted")
+      (map-set player-achievement-stats tx-sender
+        (merge stats {items-crafted: (+ (get items-crafted stats) increment)})
+      )
+      (if (is-eq stat-type "collected")
+        (map-set player-achievement-stats tx-sender
+          (merge stats {items-collected: (+ (get items-collected stats) increment)})
+        )
+        (if (is-eq stat-type "quests")
+          (map-set player-achievement-stats tx-sender
+            (merge stats {quests-completed: (+ (get quests-completed stats) increment)})
+          )
+          (if (is-eq stat-type "staked")
+            (map-set player-achievement-stats tx-sender
+              (merge stats {items-staked: (+ (get items-staked stats) increment)})
+            )
+            (if (is-eq stat-type "traded")
+              (map-set player-achievement-stats tx-sender
+                (merge stats {trades-completed: (+ (get trades-completed stats) increment)})
+              )
+              false
+            )
+          )
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (toggle-achievement-status (achievement-id uint))
+  (let
+    (
+      (achievement-data (unwrap! (map-get? achievements achievement-id) err-achievement-not-found))
+      (current-status (get active achievement-data))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set achievements achievement-id (merge achievement-data {active: (not current-status)}))
+    (ok (not current-status))
+  )
+)
+
+(define-read-only (check-achievement-eligibility (player principal) (achievement-id uint))
+  (let
+    (
+      (achievement-data (unwrap! (map-get? achievements achievement-id) false))
+      (stats (get-player-achievement-stats player))
+      (player-progress (map-get? player-achievements {player: player, achievement-id: achievement-id}))
+      (current-progress (get-achievement-progress stats (get criteria-type achievement-data)))
+    )
+    (match player-progress
+      existing (not (get claimed existing))
+      (>= current-progress (get criteria-value achievement-data))
+    )
+  )
+)
+
+(define-read-only (get-achievement-completion-rate (player principal))
+  (let
+    (
+      (stats (get-player-achievement-stats player))
+      (total-achievements (var-get next-achievement-id))
+    )
+    (if (> total-achievements u0)
+      (/ (* (get total-claimed stats) u100) total-achievements)
+      u0
+    )
+  )
+)
+
+(define-private (get-achievement-progress 
+  (stats {total-claimed: uint, items-crafted: uint, items-collected: uint, quests-completed: uint, items-staked: uint, trades-completed: uint})
+  (criteria-type (string-ascii 20))
+)
+  (if (is-eq criteria-type "crafted")
+    (get items-crafted stats)
+    (if (is-eq criteria-type "collected")
+      (get items-collected stats)
+      (if (is-eq criteria-type "quests")
+        (get quests-completed stats)
+        (if (is-eq criteria-type "staked")
+          (get items-staked stats)
+          (if (is-eq criteria-type "traded")
+            (get trades-completed stats)
+            u0
+          )
+        )
+      )
+    )
+  )
 )
