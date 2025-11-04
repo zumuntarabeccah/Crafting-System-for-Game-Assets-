@@ -21,6 +21,7 @@
 (define-constant err-achievement-already-claimed (err u119))
 (define-constant err-achievement-locked (err u120))
 (define-constant err-criteria-not-met (err u121))
+(define-constant err-not-authorized (err u122))
 
 (define-data-var next-item-id uint u1)
 (define-data-var next-recipe-id uint u1)
@@ -52,6 +53,11 @@
 (define-map player-inventory
   {player: principal, item-id: uint}
   uint
+)
+
+(define-map operator-approvals
+  {owner: principal, operator: principal}
+  bool
 )
 
 (define-map item-owners
@@ -411,6 +417,36 @@
     
     (map-set player-inventory {player: tx-sender, item-id: item-id} (- sender-balance quantity))
     (map-set player-inventory {player: recipient, item-id: item-id} (+ recipient-balance quantity))
+    (ok true)
+  )
+)
+
+(define-read-only (is-operator-approved (owner principal) (operator principal))
+  (default-to false (map-get? operator-approvals {owner: owner, operator: operator}))
+)
+
+(define-public (set-operator-approval (operator principal) (approved bool))
+  (begin
+    (map-set operator-approvals {owner: tx-sender, operator: operator} approved)
+    (ok approved)
+  )
+)
+
+(define-public (transfer-from (from principal) (to principal) (item-id uint) (quantity uint))
+  (let
+    (
+      (item-data (unwrap! (map-get? items item-id) err-not-found))
+      (is-tradeable (get tradeable item-data))
+      (authorized (or (is-eq tx-sender from) (default-to false (map-get? operator-approvals {owner: from, operator: tx-sender}))))
+      (from-balance (get-player-item-balance from item-id))
+      (to-balance (get-player-item-balance to item-id))
+    )
+    (asserts! is-tradeable err-invalid-recipe)
+    (asserts! authorized err-not-authorized)
+    (asserts! (> quantity u0) err-invalid-quantity)
+    (asserts! (>= from-balance quantity) err-insufficient-materials)
+    (map-set player-inventory {player: from, item-id: item-id} (- from-balance quantity))
+    (map-set player-inventory {player: to, item-id: item-id} (+ to-balance quantity))
     (ok true)
   )
 )
